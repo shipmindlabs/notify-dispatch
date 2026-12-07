@@ -140,6 +140,32 @@ adapter, is skipped. If none is left, `send` raises `UnroutableError`; if the
 provider itself fails, the error is wrapped in `DeliveryError` carrying the
 channel and address.
 
+## Subjects
+
+An email needs a subject line, and a subject line is as much a template as the
+body. Pass a `Template` as `subject=` and it is rendered from the same context,
+before anything reaches a provider.
+
+```python
+subject = Template(
+    name="order_confirmed_subject",
+    text="Order {order_id} confirmed",
+    variables=(Variable("order_id", str),),
+)
+
+receipt = dispatcher.send(grace, confirmation, context, subject=subject)
+receipt.message.subject  # 'Order A-1042 confirmed'
+```
+
+A subject usually says less than the body, so it is rendered with the variables
+it declares and the rest of the context does not count as unknown. A value it
+does declare and the context does not carry raises `MissingVariableError`, just
+as a body would, and nothing is sent. A `LocalizedTemplate` works here too and
+is resolved on the same locale as the body, so the subject is in the language the
+message is. A plain string is still a plain string, and a send without a subject
+leaves `EmailAdapter(default_subject=…)` to fill it in. The subject travels on
+`message.subject`, so an adapter for a channel that has no subject ignores it.
+
 ## Locales
 
 A notification is one template with a variant per language, keyed by language

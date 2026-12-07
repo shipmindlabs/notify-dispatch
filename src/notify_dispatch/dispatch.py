@@ -8,9 +8,10 @@ fall back to the next one the recipient is reachable on, a delivery that never
 succeeds is kept as a dead letter instead of disappearing, an event that arrives
 twice under the same dedup key is delivered once, an address that asked not to
 be notified is skipped before a provider ever sees it, and a recipient with a
-locale gets the variant of the template written in their language. One call also
-carries a notification to a whole audience, with a result for every recipient
-rather than an exception for the first one nobody can reach.
+locale gets the variant of the template written in their language. A subject is
+a template too, rendered from the same context and the same locale as the body.
+One call also carries a notification to a whole audience, with a result for
+every recipient rather than an exception for the first one nobody can reach.
 """
 
 from __future__ import annotations
@@ -458,7 +459,7 @@ class Dispatcher:
         context: Mapping[str, object] | None = None,
         *,
         channel: Channel | None = None,
-        subject: str | None = None,
+        subject: str | Template | LocalizedTemplate | None = None,
         urgency: Urgency = Urgency.NORMAL,
         now: datetime | None = None,
         retry: RetryPolicy | None = None,
@@ -474,8 +475,10 @@ class Dispatcher:
         accepted the message: a redelivery of the same event gets the first
         receipt back instead of being sent again, while a send that failed
         leaves the key free. A ``locale`` overrides the recipient's own and is
-        only consulted for a ``LocalizedTemplate``. An address on the
-        suppression list is skipped even for an urgent send.
+        only consulted for a ``LocalizedTemplate``. A ``subject`` may be a
+        string or a template, and a template is rendered from the same context
+        and the same locale as the body, with the variables it declares. An
+        address on the suppression list is skipped even for an urgent send.
         """
         moment = now if now is not None else self._clock()
         if dedup_key is None:
@@ -522,7 +525,7 @@ class Dispatcher:
         context: Mapping[str, object] | None = None,
         *,
         channel: Channel | None = None,
-        subject: str | None = None,
+        subject: str | Template | LocalizedTemplate | None = None,
         urgency: Urgency = Urgency.NORMAL,
         now: datetime | None = None,
         retry: RetryPolicy | None = None,
@@ -575,17 +578,18 @@ class Dispatcher:
         context: Mapping[str, object] | None,
         *,
         channel: Channel | None,
-        subject: str | None,
+        subject: str | Template | LocalizedTemplate | None,
         urgency: Urgency,
         moment: datetime,
         retry: RetryPolicy | None,
         fallback: bool | None,
         locale: str | None,
     ) -> Receipt:
-        chosen, variant = self._localize(
-            template, locale if locale is not None else recipient.locale
-        )
-        body = variant.render(context or {})
+        wanted = locale if locale is not None else recipient.locale
+        chosen, variant = self._localize(template, wanted)
+        values = context or {}
+        body = variant.render(values)
+        line = self._subject(subject, values, wanted)
         candidates = (channel,) if channel is not None else self._preference(recipient)
         may_fall_back = fallback if fallback is not None else self._fallback
         routes: list[tuple[ChannelAdapter, Message]] = []
@@ -608,7 +612,7 @@ class Dispatcher:
                 body=body,
                 channel=candidate,
                 address=address,
-                subject=subject,
+                subject=line,
                 urgency=urgency,
                 locale=chosen,
             )
@@ -631,6 +635,21 @@ class Dispatcher:
         if isinstance(template, LocalizedTemplate):
             return template.resolve(locale)
         return None, template
+
+    def _subject(
+        self,
+        subject: str | Template | LocalizedTemplate | None,
+        values: Mapping[str, object],
+        locale: str | None,
+    ) -> str | None:
+        if subject is None or isinstance(subject, str):
+            return subject
+        _, variant = self._localize(subject, locale)
+        # a subject usually says less than a body, so it takes what it declares
+        declared = set(variant.variable_names)
+        return variant.render(
+            {name: value for name, value in values.items() if name in declared}
+        )
 
     def _deliver(
         self,
