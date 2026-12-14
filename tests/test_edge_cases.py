@@ -3,8 +3,11 @@
 The happy paths live in the suites next to this one; what is collected here are
 the awkward corners: a window hit exactly on its boundary, a key that expires
 while it is still in flight, a language subtag nobody should accept, a channel
-that is unreachable only because its adapter was never registered, and the
-things a ticket does when the send behind it was never going to work.
+that is unreachable only because its adapter was never registered, the things a
+ticket does when the send behind it was never going to work, an opt-out that
+outranks both a quiet window and an urgent send, a batch that must be read on a
+single moment, and a subject that declares a variable the body knows nothing
+about.
 """
 
 from __future__ import annotations
@@ -12,7 +15,7 @@ from __future__ import annotations
 from datetime import time, timedelta
 
 import pytest
-from conftest import ADA, CONTEXT, NIGHT, NOW, ORDER_CONFIRMED, OVERNIGHT, Recorder
+from conftest import ADA, BODY, CONTEXT, NIGHT, NOW, ORDER_CONFIRMED, OVERNIGHT, Recorder
 
 from notify_dispatch import (
     Channel,
@@ -24,6 +27,7 @@ from notify_dispatch import (
     MalformedLocaleError,
     Message,
     MissingLocaleError,
+    MissingVariableError,
     Outbox,
     PushAdapter,
     QuietHours,
@@ -32,8 +36,13 @@ from notify_dispatch import (
     Recipient,
     RetryPolicy,
     SmsAdapter,
+    SuppressedError,
+    Suppression,
+    SuppressionList,
     Template,
+    UnknownVariableError,
     UnroutableError,
+    Urgency,
     Variable,
     Worker,
     fallback_chain,
@@ -429,3 +438,346 @@ def test_stopping_a_worker_twice_is_harmless(make_dispatcher):
     worker.stop()
 
     assert not worker.is_running
+
+
+def test_an_opt_out_is_not_overridden_by_urgency(make_dispatcher):
+    sms = Recorder()
+    blocks = SuppressionList([Suppression("+491", reason="unsubscribed")])
+    dispatcher = make_dispatcher(SmsAdapter(sms), suppressions=blocks)
+
+    with pytest.raises(SuppressedError) as excinfo:
+        dispatcher.send(ADA, ORDER_CONFIRMED, CONTEXT, urgency=Urgency.URGENT)
+
+    assert excinfo.value.suppressed == (Channel.SMS,)
+    assert "unsubscribed" in str(excinfo.value)
+    assert not sms.calls
+
+
+def test_an_opt_out_is_reported_before_a_quiet_window(make_dispatcher):
+    push, sms = Recorder(), Recorder()
+    blocks = SuppressionList()
+    blocks.suppress("tok", channel=Channel.PUSH, reason="token rejected")
+    dispatcher = make_dispatcher(
+        PushAdapter(push), SmsAdapter(sms), suppressions=blocks
+    )
+    recipient = Recipient(device_token="tok", phone="+491", quiet_hours=QUIET_SMS)
+
+    with pytest.raises(SuppressedError) as excinfo:
+        dispatcher.send(recipient, ORDER_CONFIRMED, CONTEXT, now=NIGHT)
+
+    assert excinfo.value.suppressed == (Channel.PUSH,)
+    assert not push.calls and not sms.calls
+
+
+def test_an_entry_for_one_channel_leaves_the_others_alone(make_dispatcher):
+    sms, email = Recorder(), Recorder()
+    blocks = SuppressionList()
+    blocks.suppress("a@example.com", channel=Channel.EMAIL, reason="hard bounce")
+    dispatcher = make_dispatcher(
+        SmsAdapter(sms), EmailAdapter(email), suppressions=blocks
+    )
+
+    receipt = dispatcher.send(REACHABLE, ORDER_CONFIRMED, CONTEXT)
+
+    assert receipt.channel is Channel.SMS
+    assert blocks.is_suppressed("a@example.com", Channel.EMAIL)
+    assert not blocks.is_suppressed("a@example.com", Channel.SMS)
+    assert not email.calls
+
+
+def test_lifting_one_channel_leaves_a_blanket_entry_standing():
+    blocks = SuppressionList()
+    blocks.suppress("a@example.com", reason="unsubscribed")
+    blocks.suppress("a@example.com", channel=Channel.EMAIL, reason="hard bounce")
+
+    lifted = blocks.allow("a@example.com", channel=Channel.EMAIL)
+
+    assert [entry.reason for entry in lifted] == ["hard bounce"]
+    assert blocks.suppression_for("a@example.com", Channel.EMAIL).channel is None
+    assert len(blocks) == 1
+
+
+def test_lifting_without_a_channel_takes_every_entry():
+    blocks = SuppressionList()
+    blocks.suppress("a@example.com", reason="unsubscribed")
+    blocks.suppress("a@example.com", channel=Channel.EMAIL, reason="hard bounce")
+
+    assert len(blocks.allow("a@example.com")) == 2
+    assert len(blocks) == 0
+    assert blocks.allow("a@example.com") == ()
+
+
+def test_a_second_entry_for_the_same_channel_replaces_the_first():
+    blocks = SuppressionList()
+    blocks.suppress("+491", channel=Channel.SMS, reason="unsubscribed")
+    blocks.suppress("+491", channel=Channel.SMS, reason="complaint")
+
+    assert len(blocks) == 1
+    assert blocks.suppression_for("+491", Channel.SMS).reason == "complaint"
+
+
+def test_an_address_nobody_could_refuse_is_rejected():
+    with pytest.raises(ValueError):
+        Suppression("")
+    with pytest.raises(ValueError):
+        SuppressionList().suppress("")
+
+
+def test_an_entry_says_what_it_refuses_and_why():
+    blanket = Suppression("+491", reason="unsubscribed")
+    pinned = Suppression("+491", channel=Channel.SMS)
+
+    assert str(blanket) == "'+491' on every channel: unsubscribed"
+    assert str(pinned) == "'+491' on sms"
+    assert repr(SuppressionList([blanket])) == "SuppressionList(1 entries)"
+
+
+def test_a_send_refused_everywhere_lists_each_reason_once(make_dispatcher):
+    blocks = SuppressionList()
+    blocks.suppress("tok", channel=Channel.PUSH, reason="token rejected")
+    blocks.suppress("+491", channel=Channel.SMS, reason="unsubscribed")
+    blocks.suppress("a@example.com", reason="unsubscribed")
+    dispatcher = make_dispatcher(
+        PushAdapter(Recorder()),
+        SmsAdapter(Recorder()),
+        EmailAdapter(Recorder()),
+        suppressions=blocks,
+    )
+
+    with pytest.raises(SuppressedError) as excinfo:
+        dispatcher.send(REACHABLE, ORDER_CONFIRMED, CONTEXT)
+
+    assert excinfo.value.suppressed == (Channel.PUSH, Channel.SMS, Channel.EMAIL)
+    assert set(excinfo.value.refused) == set(Channel)
+    assert str(excinfo.value).endswith("(token rejected; unsubscribed)")
+
+
+def test_an_entry_without_a_reason_adds_nothing_to_the_error(make_dispatcher):
+    blocks = SuppressionList([Suppression("+491")])
+    dispatcher = make_dispatcher(SmsAdapter(Recorder()), suppressions=blocks)
+
+    with pytest.raises(SuppressedError) as excinfo:
+        dispatcher.send(ADA, ORDER_CONFIRMED, CONTEXT)
+
+    assert str(excinfo.value).endswith("is suppressed on sms")
+
+
+def test_a_pinned_channel_that_is_refused_is_suppressed_not_unroutable(
+    make_dispatcher,
+):
+    sms = Recorder()
+    blocks = SuppressionList([Suppression("+491", channel=Channel.SMS)])
+    dispatcher = make_dispatcher(SmsAdapter(sms), suppressions=blocks)
+
+    with pytest.raises(SuppressedError):
+        dispatcher.send(ADA, ORDER_CONFIRMED, CONTEXT, channel=Channel.SMS)
+
+    assert not sms.calls
+
+
+def test_a_refused_channel_is_skipped_rather_than_fallen_back_from(make_dispatcher):
+    push, sms = Recorder(failures=99), Recorder()
+    blocks = SuppressionList([Suppression("tok", channel=Channel.PUSH)])
+    dispatcher = make_dispatcher(
+        PushAdapter(push), SmsAdapter(sms), suppressions=blocks, fallback=True
+    )
+
+    receipt = dispatcher.send(REACHABLE, ORDER_CONFIRMED, CONTEXT)
+
+    assert receipt.channel is Channel.SMS
+    assert receipt.attempts == 1
+    assert not push.calls
+
+
+def test_a_refused_send_leaves_its_dedup_key_free(make_dispatcher):
+    blocks = SuppressionList([Suppression("+491")])
+    dispatcher = make_dispatcher(SmsAdapter(Recorder()), suppressions=blocks)
+
+    with pytest.raises(SuppressedError):
+        dispatcher.send(ADA, ORDER_CONFIRMED, CONTEXT, dedup_key="evt-1")
+
+    assert dispatcher.dedup.get("evt-1", at=NOW) is None
+    assert len(dispatcher.dedup) == 0
+
+
+def test_clearing_the_list_lets_an_address_through_again(make_dispatcher):
+    sms = Recorder()
+    blocks = SuppressionList([Suppression("+491")])
+    dispatcher = make_dispatcher(SmsAdapter(sms), suppressions=blocks)
+
+    blocks.clear()
+    receipt = dispatcher.send(ADA, ORDER_CONFIRMED, CONTEXT)
+
+    assert receipt.channel is Channel.SMS
+    assert len(blocks) == 0
+
+
+def test_an_audience_of_nobody_is_a_batch_of_nothing(make_dispatcher):
+    sms = Recorder()
+    dispatcher = make_dispatcher(SmsAdapter(sms))
+
+    batch = dispatcher.send_many([], ORDER_CONFIRMED, CONTEXT)
+
+    assert len(batch) == 0
+    assert batch.all_sent
+    assert batch.sent == 0 and batch.failed == 0
+    assert "0 of 0 recipient(s)" in str(batch)
+    assert not sms.calls
+
+
+def test_a_template_error_ends_the_whole_batch(make_dispatcher):
+    sms = Recorder()
+    dispatcher = make_dispatcher(SmsAdapter(sms))
+
+    with pytest.raises(MissingVariableError):
+        dispatcher.send_many([ADA, Recipient(phone="+492")], ORDER_CONFIRMED, {})
+
+    assert not sms.calls
+
+
+def test_a_batch_dedup_key_must_be_a_function_of_the_recipient(make_dispatcher):
+    sms = Recorder()
+    dispatcher = make_dispatcher(SmsAdapter(sms))
+
+    with pytest.raises(TypeError):
+        dispatcher.send_many([ADA], ORDER_CONFIRMED, CONTEXT, dedup_key="evt-1")
+
+    assert not sms.calls
+
+
+def test_the_whole_batch_is_read_on_one_moment(make_dispatcher, clock):
+    clock.now = NIGHT
+    clock.step = timedelta(hours=8)
+    sms = Recorder()
+    dispatcher = make_dispatcher(SmsAdapter(sms))
+    audience = [
+        Recipient(phone="+491", quiet_hours=OVERNIGHT),
+        Recipient(phone="+492", quiet_hours=OVERNIGHT),
+    ]
+
+    batch = dispatcher.send_many(audience, ORDER_CONFIRMED, CONTEXT)
+
+    assert batch.sent == 0
+    assert [type(result.error) for result in batch.failures] == [
+        QuietHoursError,
+        QuietHoursError,
+    ]
+    assert not sms.calls
+
+
+def test_two_recipients_of_one_event_do_not_share_a_key(make_dispatcher):
+    sms = Recorder()
+    dispatcher = make_dispatcher(SmsAdapter(sms))
+
+    batch = dispatcher.send_many(
+        [ADA, Recipient(phone="+492")],
+        ORDER_CONFIRMED,
+        CONTEXT,
+        dedup_key=lambda recipient: f"evt-1:{recipient.phone}",
+    )
+
+    assert batch.sent == 2
+    assert [receipt.duplicate for receipt in batch.receipts] == [False, False]
+    assert len(sms.calls) == 2
+    assert len(dispatcher.dedup) == 2
+
+
+def test_the_same_recipient_twice_is_notified_once(make_dispatcher):
+    sms = Recorder()
+    dispatcher = make_dispatcher(SmsAdapter(sms))
+
+    batch = dispatcher.send_many(
+        [ADA, ADA],
+        ORDER_CONFIRMED,
+        CONTEXT,
+        dedup_key=lambda recipient: f"evt-1:{recipient.phone}",
+    )
+
+    assert [receipt.duplicate for receipt in batch.receipts] == [False, True]
+    assert len(sms.calls) == 1
+
+
+def test_every_exhausted_recipient_of_a_batch_is_its_own_dead_letter(make_dispatcher):
+    sms = Recorder(failures=99)
+    dispatcher = make_dispatcher(SmsAdapter(sms))
+
+    batch = dispatcher.send_many(
+        [ADA, Recipient(phone="+492")], ORDER_CONFIRMED, CONTEXT
+    )
+
+    assert batch.failed == 2
+    assert not batch.receipts
+    assert [letter.address for letter in dispatcher.dead_letters] == ["+491", "+492"]
+
+
+def test_a_subject_variable_the_body_does_not_declare_is_unknown_to_it(
+    make_dispatcher,
+):
+    email = Recorder()
+    dispatcher = make_dispatcher(EmailAdapter(email))
+    subject = Template(
+        "order_confirmed_subject",
+        "Order {order_id} for {customer}",
+        (Variable("order_id", str), Variable("customer", str)),
+    )
+
+    with pytest.raises(UnknownVariableError) as excinfo:
+        dispatcher.send(
+            Recipient(email="a@example.com"),
+            ORDER_CONFIRMED,
+            {"order_id": "A-1042", "customer": "Ada"},
+            subject=subject,
+        )
+
+    assert excinfo.value.unknown == ("customer",)
+    assert not email.calls
+
+
+def test_a_subject_that_declares_nothing_ignores_the_context(make_dispatcher):
+    email = Recorder()
+    dispatcher = make_dispatcher(EmailAdapter(email))
+    subject = Template("order_confirmed_subject", "Your order")
+
+    receipt = dispatcher.send(
+        Recipient(email="a@example.com"), ORDER_CONFIRMED, CONTEXT, subject=subject
+    )
+
+    assert receipt.message.subject == "Your order"
+    assert email.calls == [("a@example.com", "Your order", BODY)]
+
+
+def test_an_empty_subject_leaves_the_adapter_to_fill_it_in(make_dispatcher):
+    email = Recorder()
+    dispatcher = make_dispatcher(EmailAdapter(email, default_subject="Notification"))
+
+    receipt = dispatcher.send(
+        Recipient(email="a@example.com"), ORDER_CONFIRMED, CONTEXT, subject=""
+    )
+
+    assert receipt.message.subject == ""
+    assert email.calls == [("a@example.com", "Notification", BODY)]
+
+
+def test_a_localized_subject_falls_back_like_a_body_does(make_dispatcher):
+    email = Recorder()
+    dispatcher = make_dispatcher(EmailAdapter(email))
+    subject = LocalizedTemplate.from_texts(
+        "order_shipped_subject",
+        {
+            "en": "Order {order_id} shipped",
+            "de": "Bestellung {order_id} versandt",
+        },
+        variables=ORDER_ID,
+    )
+
+    receipt = dispatcher.send(
+        Recipient(email="a@example.com"),
+        SHIPPED,
+        CONTEXT,
+        subject=subject,
+        locale="de-AT",
+    )
+
+    assert receipt.message.locale == "de"
+    assert receipt.message.subject == "Bestellung A-1042 versandt"
+    assert receipt.message.body == "Bestellung A-1042 ist unterwegs."
