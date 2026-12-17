@@ -4,8 +4,9 @@ A notification caused by a web request should not make that request wait for a
 provider. Enqueueing hands back a ticket and touches nothing; draining performs
 the queued sends in the order they arrived and resolves every ticket to the
 receipt it produced or the exception it raised, so a failed notification is an
-object someone can look at rather than a traceback in a worker log. A worker is
-that drain on a thread of its own.
+object someone can look at rather than a traceback in a worker log. A ticket no
+drain has taken yet can still be called off. A worker is that drain on a thread
+of its own.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from notify_dispatch.templates import Template
 __all__ = [
     "Outbox",
     "Ticket",
+    "TicketCancelledError",
     "TicketPendingError",
     "TicketState",
     "Worker",
@@ -39,12 +41,21 @@ class TicketPendingError(DispatchError):
         super().__init__(f"ticket {ticket_id!r} has not been drained yet")
 
 
+class TicketCancelledError(DispatchError):
+    """The ticket was called off before a drain took it."""
+
+    def __init__(self, ticket_id: str) -> None:
+        self.ticket_id = ticket_id
+        super().__init__(f"ticket {ticket_id!r} was cancelled before it was sent")
+
+
 class TicketState(str, Enum):
     """How far a queued send has got."""
 
     PENDING = "pending"
     SENT = "sent"
     FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
 class Ticket:
@@ -67,6 +78,7 @@ class Ticket:
         self.enqueued_at = enqueued_at
         self._receipt: Receipt | None = None
         self._error: BaseException | None = None
+        self._cancelled = False
         self._settled = Event()
 
     @property
@@ -75,6 +87,8 @@ class Ticket:
 
     @property
     def state(self) -> TicketState:
+        if self._cancelled:
+            return TicketState.CANCELLED
         if not self._settled.is_set():
             return TicketState.PENDING
         return TicketState.SENT if self._error is None else TicketState.FAILED
@@ -90,6 +104,10 @@ class Ticket:
     @property
     def is_failed(self) -> bool:
         return self.state is TicketState.FAILED
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self.state is TicketState.CANCELLED
 
     @property
     def receipt(self) -> Receipt | None:
@@ -119,6 +137,11 @@ class Ticket:
 
     def _fail(self, error: BaseException) -> None:
         self._error = error
+        self._settled.set()
+
+    def _cancel(self) -> None:
+        self._cancelled = True
+        self._error = TicketCancelledError(self.id)
         self._settled.set()
 
     def __repr__(self) -> str:
@@ -166,6 +189,22 @@ class Outbox:
             self._queue.append(ticket)
             self._arrivals.notify_all()
         return ticket
+
+    def cancel(self, ticket: Ticket) -> bool:
+        """Call off a ticket that is still queued and report whether it was.
+
+        A cancelled ticket is dropped from the queue and settled as
+        ``CANCELLED``, so no provider ever sees it. A ticket a drain has
+        already taken, one that is already settled, and one this outbox never
+        held are left exactly as they are.
+        """
+        with self._arrivals:
+            try:
+                self._queue.remove(ticket)
+            except ValueError:
+                return False
+            ticket._cancel()
+            return True
 
     def drain(self, *, limit: int | None = None) -> tuple[Ticket, ...]:
         """Send the queued tickets in order and return the ones handled.

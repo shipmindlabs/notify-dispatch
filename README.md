@@ -414,6 +414,24 @@ A drain settles every ticket it handles, and a ticket is the place to look:
 - `drain(limit=n)` sends at most `n` tickets and leaves the rest queued, which is
   how a drain is kept short enough to interleave with other work.
 
+An order cancelled a moment after it was placed should not still be confirmed by
+SMS, so a ticket can be called off while it is queued:
+
+```python
+ticket = outbox.enqueue(ada, confirmation, context)
+
+outbox.cancel(ticket)  # True — the ticket was still queued
+ticket.state           # <TicketState.CANCELLED: 'cancelled'>
+ticket.result()        # TicketCancelledError
+```
+
+`cancel` drops the ticket from the queue and settles it as `CANCELLED`, so no
+provider ever sees it and a caller blocked in `ticket.wait()` is released at
+once. It returns whether it actually cancelled anything: a ticket a drain has
+already taken, one that is already settled or cancelled, and one this outbox
+never held are all left exactly as they are. Cancelling is therefore a race a
+drain can win, and the return value is how you learn who did.
+
 ## Workers
 
 A `Worker` is that drain on a thread of its own.

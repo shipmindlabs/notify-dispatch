@@ -42,6 +42,7 @@ from notify_dispatch.locales import (
 from notify_dispatch.outbox import (
     Outbox,
     Ticket,
+    TicketCancelledError,
     TicketPendingError,
     TicketState,
     Worker,
@@ -99,6 +100,7 @@ __all__ = [
     "TemplateDefinitionError",
     "TemplateError",
     "Ticket",
+    "TicketCancelledError",
     "TicketPendingError",
     "TicketState",
     "UnknownVariableError",
