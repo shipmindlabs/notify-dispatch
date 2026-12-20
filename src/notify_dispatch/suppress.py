@@ -23,6 +23,11 @@ __all__ = [
 ]
 
 
+def _match_key(address: str) -> str:
+    # a bounce recorded for Ann@Example.com is the same mailbox as ann@example.com
+    return address.strip().casefold()
+
+
 @dataclass(frozen=True)
 class Suppression:
     """One address that may not be notified, on one channel or on all of them."""
@@ -38,7 +43,7 @@ class Suppression:
 
     def covers(self, address: str, channel: Channel) -> bool:
         """Return whether this entry refuses a handover to an address."""
-        if self.address != address:
+        if _match_key(self.address) != _match_key(address):
             return False
         return self.channel is None or self.channel is channel
 
@@ -49,11 +54,16 @@ class Suppression:
 
 
 class SuppressionList:
-    """The addresses a provider must not be handed, however often an event asks."""
+    """The addresses a provider must not be handed, however often an event asks.
+
+    An address is matched stripped and casefolded, so the spelling a bounce was
+    recorded in does not decide whether a send is refused; an entry keeps the
+    address exactly as it was given.
+    """
 
     def __init__(self, entries: Iterable[Suppression] = ()) -> None:
         self._entries: dict[tuple[str, Channel | None], Suppression] = {
-            (entry.address, entry.channel): entry for entry in entries
+            (_match_key(entry.address), entry.channel): entry for entry in entries
         }
         self._lock = Lock()
 
@@ -68,7 +78,7 @@ class SuppressionList:
         """Refuse an address, on one channel or on every one, and return the entry."""
         entry = Suppression(address=address, channel=channel, reason=reason, at=at)
         with self._lock:
-            self._entries[(entry.address, entry.channel)] = entry
+            self._entries[(_match_key(entry.address), entry.channel)] = entry
         return entry
 
     def allow(
@@ -79,24 +89,26 @@ class SuppressionList:
         Without a channel every entry for the address is lifted; with one, only
         the entry for that channel, so a blanket entry survives it.
         """
+        wanted = _match_key(address)
         with self._lock:
             keys = [
                 key
                 for key in self._entries
-                if key[0] == address and (channel is None or key[1] is channel)
+                if key[0] == wanted and (channel is None or key[1] is channel)
             ]
             return tuple(self._entries.pop(key) for key in keys)
 
     def suppression_for(self, address: str, channel: Channel) -> Suppression | None:
         """Return the entry refusing this handover, the channel's own one first."""
+        wanted = _match_key(address)
         with self._lock:
-            entry = self._entries.get((address, channel))
+            entry = self._entries.get((wanted, channel))
             if entry is not None:
                 return entry
-            return self._entries.get((address, None))
+            return self._entries.get((wanted, None))
 
     def is_suppressed(self, address: str, channel: Channel) -> bool:
-        """Return whether an address may still be handed to a channel."""
+        """Return whether an address is refused on a channel."""
         return self.suppression_for(address, channel) is not None
 
     @property

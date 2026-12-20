@@ -7,6 +7,7 @@ from conftest import ADA, BODY, CONTEXT, NIGHT, NOW, ORDER_CONFIRMED, OVERNIGHT,
 
 from notify_dispatch import (
     Channel,
+    EmailAdapter,
     PushAdapter,
     Recipient,
     SmsAdapter,
@@ -17,6 +18,8 @@ from notify_dispatch import (
 )
 
 REACHABLE = Recipient(device_token="tok", phone="+491", email="a@example.com")
+ANN = Recipient(email="ann@example.com")
+ANN_SHOUTING = Recipient(email="Ann@Example.com")
 
 
 def test_a_suppressed_channel_is_skipped_like_a_missing_address(make_dispatcher):
@@ -155,6 +158,73 @@ def test_allowing_one_channel_keeps_the_rest():
     assert blocked.allow("+491", channel=Channel.SMS)
     assert blocked.allow("+491", channel=Channel.SMS) == ()
     assert blocked.is_suppressed("tok", Channel.PUSH)
+
+
+def test_a_bounce_in_one_spelling_refuses_the_other():
+    blocked = SuppressionList()
+    blocked.suppress("Ann@Example.com", reason="hard bounce")
+
+    assert blocked.is_suppressed("ann@example.com", Channel.EMAIL)
+    assert blocked.is_suppressed("ANN@EXAMPLE.COM", Channel.EMAIL)
+    assert blocked.suppression_for("ann@example.com", Channel.EMAIL).reason == (
+        "hard bounce"
+    )
+
+
+def test_a_bounce_in_the_plain_spelling_refuses_the_shouted_one():
+    blocked = SuppressionList([Suppression("ann@example.com", channel=Channel.EMAIL)])
+
+    assert blocked.is_suppressed("Ann@Example.com", Channel.EMAIL)
+    assert not blocked.is_suppressed("Ann@Example.com", Channel.SMS)
+
+
+def test_the_other_spelling_is_one_entry_and_keeps_the_address_as_given():
+    blocked = SuppressionList()
+
+    entry = blocked.suppress(" Ann@Example.com ", channel=Channel.EMAIL)
+    blocked.suppress("ann@example.com", channel=Channel.EMAIL, reason="complaint")
+
+    assert entry.address == " Ann@Example.com "
+    assert entry.covers("ann@example.com", Channel.EMAIL)
+    assert len(blocked) == 1
+    assert blocked.entries[0].reason == "complaint"
+
+
+def test_a_send_to_the_other_spelling_is_refused(make_dispatcher):
+    email = Recorder()
+    blocked = SuppressionList([Suppression("Ann@Example.com")])
+    dispatcher = make_dispatcher(EmailAdapter(email), suppressions=blocked)
+
+    with pytest.raises(SuppressedError):
+        dispatcher.send(ANN, ORDER_CONFIRMED, CONTEXT)
+
+    assert not email.calls
+
+
+def test_a_send_in_the_shouted_spelling_is_refused_too(make_dispatcher):
+    email = Recorder()
+    blocked = SuppressionList([Suppression("ann@example.com")])
+    dispatcher = make_dispatcher(EmailAdapter(email), suppressions=blocked)
+
+    with pytest.raises(SuppressedError):
+        dispatcher.send(ANN_SHOUTING, ORDER_CONFIRMED, CONTEXT)
+
+    assert not email.calls
+
+
+def test_allowing_the_other_spelling_lifts_the_entry(make_dispatcher):
+    email = Recorder()
+    blocked = SuppressionList()
+    blocked.suppress("Ann@Example.com", channel=Channel.EMAIL)
+    dispatcher = make_dispatcher(EmailAdapter(email), suppressions=blocked)
+
+    lifted = blocked.allow("ann@example.com")
+
+    assert len(lifted) == 1
+    assert lifted[0].address == "Ann@Example.com"
+    assert len(blocked) == 0
+    assert dispatcher.send(ANN, ORDER_CONFIRMED, CONTEXT).channel is Channel.EMAIL
+    assert email.calls == [("ann@example.com", "", BODY)]
 
 
 def test_an_entry_records_when_and_why():
